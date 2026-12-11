@@ -506,15 +506,17 @@ def test_split_calendar_windows_non_overlapping() -> None:
 
 
 @pytest.mark.parametrize("is_futures", [False, True])
-def test_today_realtime_minutes_respect_request_bounds(
+def test_today_realtime_minutes_sorted_and_routed(
     monkeypatch: pytest.MonkeyPatch,
     is_futures: bool,
 ) -> None:
+    """验证当日实时分钟会按时间升序返回且期货16:30前跳过历史接口。"""
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
     start: datetime = datetime(2026, 12, 7, 9, 35, tzinfo=CHINA_TZ)
     end: datetime = start + timedelta(minutes=1)
-    symbol, exchange = ("rb2701", Exchange.SHFE) if is_futures else ("600036", Exchange.SSE)
+    symbol: str = "rb2701" if is_futures else "600036"
+    exchange: Exchange = Exchange.SHFE if is_futures else Exchange.SSE
     realtime_method: str = (
         "futures_minutes_realtime" if is_futures else "stock_realtime_minute_kline"
     )
@@ -534,7 +536,7 @@ def test_today_realtime_minutes_respect_request_bounds(
     ]
     fake.responses[realtime_method] = [[{"items": rows}]]
 
-    request = HistoryRequest(
+    request: HistoryRequest = HistoryRequest(
         symbol=symbol,
         exchange=exchange,
         start=start,
@@ -542,14 +544,17 @@ def test_today_realtime_minutes_respect_request_bounds(
         interval=Interval.MINUTE,
     )
     bars: list[BarData] = feed.query_bar_history(request)
-    assert [bar.datetime for bar in bars] == [start, end]
-    assert [bar.turnover for bar in bars] == [43050.0, 43050.0]
+    assert [bar.datetime for bar in bars] == [
+        start + timedelta(minutes=offset) for offset in (-1, 0, 1, 2)
+    ]
+    assert all(bar.turnover == 43050.0 for bar in bars)
     # 期货历史端在 16:30 前不接受当日请求。
     expected_calls: list[str] = [] if is_futures else ["stock_minutes"]
     assert [name for name, _ in fake.calls] == [*expected_calls, realtime_method]
 
 
 def test_previous_trading_day_night_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证16:30前查询前一交易日夜盘时会补充调用实时接口。"""
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
     start: datetime = datetime(2026, 12, 4, 21, tzinfo=CHINA_TZ)
@@ -571,7 +576,10 @@ def test_previous_trading_day_night_minutes(monkeypatch: pytest.MonkeyPatch) -> 
         "rb2701", Exchange.SHFE, start, start + timedelta(minutes=5), Interval.MINUTE
     )
 
-    assert [bar.datetime for bar in feed.query_bar_history(night_request)] == [start]
+    assert [bar.datetime for bar in feed.query_bar_history(night_request)] == [
+        start,
+        morning,
+    ]
     assert [name for name, _ in fake.calls] == [
         "futures_minutes_single",
         "futures_minutes_realtime",
@@ -631,6 +639,7 @@ def test_infer_czce_year(
 
 
 def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证证券日K查询起止补全到当天00:00和23:59:59，并解析为00:00。"""
     monkeypatch.setattr("vnpy_ftshare.ftshare_datafeed.MAX_WORKERS", 1)
     fake: FakeFtshareClient = FakeFtshareClient()
     feed: FtshareDatafeed = _make_feed(monkeypatch, fake)
@@ -665,8 +674,8 @@ def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) ->
     req: HistoryRequest = HistoryRequest(
         symbol="600036",
         exchange=Exchange.SSE,
-        start=datetime(2024, 1, 1, tzinfo=CHINA_TZ),
-        end=datetime(2025, 3, 1, tzinfo=CHINA_TZ),
+        start=datetime(2024, 1, 1, 16, 0, tzinfo=CHINA_TZ),
+        end=datetime(2025, 3, 1, 0, 0, tzinfo=CHINA_TZ),
         interval=Interval.DAILY,
     )
     bars: list[BarData] = feed.query_bar_history(req)
@@ -683,6 +692,12 @@ def test_security_daily_bars_split_and_parse(monkeypatch: pytest.MonkeyPatch) ->
         and params["symbol"] == "600036.SH"
         and params["interval_unit"] == "day"
         for name, params in fake.calls
+    )
+    assert fake.calls[0][1]["since_ts_millis"] == to_millis(
+        datetime(2024, 1, 1, 0, 0, tzinfo=CHINA_TZ)
+    )
+    assert fake.calls[1][1]["until_ts_millis"] == to_millis(
+        datetime(2025, 3, 1, 23, 59, 59, 999000, tzinfo=CHINA_TZ)
     )
 
 

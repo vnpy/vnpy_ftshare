@@ -363,14 +363,8 @@ class FtshareDatafeed(BaseDatafeed):
             return self.query_security_daily_bars(req, resolved, start, end)
 
         if resolved.kind == AssetKind.FUTURES:
-            bars: list[BarData] = self.query_futures_minute_bars(
-                req, resolved, start, end, now
-            )
-        else:
-            bars = self.query_security_minute_bars(req, resolved, start, end, now)
-
-        # 实时接口返回整个交易日，期货夜盘也可能出现在响应里
-        return [bar for bar in bars if start <= bar.datetime <= end]
+            return self.query_futures_minute_bars(req, resolved, start, end, now)
+        return self.query_security_minute_bars(req, resolved, start, end, now)
 
     def query_tick_history(
         self,
@@ -428,10 +422,15 @@ class FtshareDatafeed(BaseDatafeed):
         end: datetime,
     ) -> list[BarData]:
         """查询沪深京证券历史日K数据。"""
+        # FTShare证券日K原始时间戳在15:00，查询起止扩展到当天00:00和23:59:59，避免漏掉首尾日
+        day_start: datetime = datetime.combine(start.date(), time.min, tzinfo=CHINA_TZ)
+        day_end: datetime = datetime.combine(
+            end.date(), time(23, 59, 59, 999000), tzinfo=CHINA_TZ
+        )
         # 服务端证券日K单次限制12个自然月，按360自然日切分并发拉取
         method_name: str = SECURITY_DAILY_METHODS[resolved.kind]
         windows: list[tuple[datetime, datetime]] = split_calendar_windows(
-            start, end, SECURITY_DAILY_WINDOW_DAYS
+            day_start, day_end, SECURITY_DAILY_WINDOW_DAYS
         )
 
         def fetch_window(window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
